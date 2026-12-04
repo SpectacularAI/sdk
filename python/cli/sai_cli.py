@@ -42,7 +42,7 @@ def main():
     except ImportError as e:
         print(f"\n[ImportError] {e}")
         print("Try installing dependencies with")
-        print("    pip install spectacularAI[full]\n")
+        print("    pip install spectacularAI[cli]\n")
         raise
 
 if __name__ == '__main__':

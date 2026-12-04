@@ -100,6 +100,12 @@ def compute_full_trajectory(keyFrames, poseTrails, outputToCam):
 
 def smooth(args):
     import spectacularAI
+    if hasattr(spectacularAI, "REPLAY_DISCONTINUED_MESSAGE"):
+        raise RuntimeError(
+            "'sai-cli smooth' has been discontinued in Python SDK version 1.56 because "
+            "the Python Replay and Mapping APIs are no longer bundled. "
+            "Use the C++ SDK or run 'pip install spectacularAI[cli]==1.55.1' to install an earlier version."
+        )
     import numpy as np
 
     # Globals

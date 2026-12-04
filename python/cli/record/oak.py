@@ -107,8 +107,14 @@ def list_oakd_devices():
 
 
 def record(args):
-    import depthai
     import spectacularAI
+    if hasattr(spectacularAI, "OAK_PLUGIN_DISCONTINUED_MESSAGE"):
+        raise RuntimeError(
+            "'sai-cli record oak' has been discontinued in Python SDK version 1.56 because "
+            "the OAK-D Python plugin is no longer bundled. "
+            "Run 'pip install spectacularAI[full]==1.55.1' to install an earlier version."
+        )
+    import depthai
     import subprocess
     import os
     import json
