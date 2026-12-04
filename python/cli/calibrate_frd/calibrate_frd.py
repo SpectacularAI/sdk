@@ -68,50 +68,96 @@ def draw_rectigle(img, pixel, color):
             color, 1)
 
 
+def load_frame(recording_path, camera_index, skip_frames, cam_calib):
+    import cv2
+    base_name = "data" if camera_index == 0 else f"data{camera_index + 1}"
+    for suffix in ("ts", "mov", "avi", "mp4", "mkv"):
+        video_path = os.path.join(recording_path, f"{base_name}.{suffix}")
+        if os.path.isfile(video_path):
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video file: {video_path}")
+            frame = None
+            for i in range(skip_frames + 1):
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    cap.release()
+                    raise RuntimeError(f"Video '{video_path}' ended after {i} frame(s).")
+            cap.release()
+            return frame
+
+    bin_path = os.path.join(recording_path, f"{base_name}.bin")
+    if os.path.isfile(bin_path):
+        width, height, pixel_format = cam_calib.get("imageWidth"), cam_calib.get("imageHeight"), "gray"
+        meta_path = bin_path + ".json"
+        if os.path.isfile(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+                width = meta.get("width", width)
+                height = meta.get("height", height)
+                pixel_format = meta.get("pixelFormat", pixel_format)
+        fmt = {"gray": (1, np.uint8, 1), "gray16le": (2, np.uint16, 1), "rgb24": (3, np.uint8, 3), "rgb32": (4, np.uint8, 4)}
+        bpp, dtype, ch = fmt[pixel_format]
+        frame_bytes = width * height * bpp
+        with open(bin_path, "rb") as f:
+            f.seek(skip_frames * frame_bytes)
+            raw = f.read(frame_bytes)
+        arr = np.frombuffer(raw, dtype=dtype)
+        if ch == 1:
+            img = arr.reshape((height, width))
+            return (img >> 8).astype(np.uint8) if dtype == np.uint16 else img
+        img = arr.reshape((height, width, ch))
+        return cv2.cvtColor(img, cv2.COLOR_RGB2BGR if ch == 3 else cv2.COLOR_RGBA2BGR)
+
+    frames_dir = os.path.join(recording_path, f"frames{camera_index + 1}")
+    if os.path.isdir(frames_dir):
+        files = sorted(f for f in os.listdir(frames_dir) if f.lower().endswith((".png", ".jpg", ".jpeg")))
+        return cv2.imread(os.path.join(frames_dir, files[skip_frames]), cv2.IMREAD_UNCHANGED)
+
+    raise FileNotFoundError(f"No video file or frames folder found for camera {camera_index} in '{recording_path}'.")
+
+
+def estimate_gravity_down_imu(recording_path, calibration_json):
+    samples = []
+    with open(os.path.join(recording_path, "data.jsonl")) as f:
+        for line in f:
+            if "accelerometer" not in line: continue
+            try:
+                sensor = json.loads(line).get("sensor")
+            except json.JSONDecodeError:
+                continue
+            if sensor is not None and sensor.get("type") == "accelerometer":
+                samples.append(sensor["values"])
+    if not samples:
+        raise RuntimeError("No accelerometer samples found in data.jsonl.")
+    acc = np.asarray(samples, dtype=np.float64)
+    if np.linalg.norm(np.std(acc, axis=0)) > 0.5:
+        print("Warning: High accelerometer variance; ensure the device was stationary during recording.")
+    mean_acc = np.mean(acc, axis=0)
+    bias = calibration_json.get("accelerometer", {}).get("additiveBias")
+    if bias is not None:
+        mean_acc = mean_acc - np.asarray(bias, dtype=np.float64)
+    return -mean_acc / np.linalg.norm(mean_acc)
+
+
 class RayApp:
     def __init__(self, args):
         self.args = args
-        self.vio_output_counter = 0
-        self.should_quit = False
         self.index = args.index
         with open(os.path.join(args.sdk_recording_path, 'calibration.json')) as f:
             self.calibration_json = json.load(f)
         num_cams =  len(self.calibration_json['cameras'])
         if (self.index >= num_cams): raise Exception(f"Too large camera index {self.index}, must be between 0 and {num_cams - 1} (inclusive).")
-        self.replay = spectacularAI.Replay(
-            args.sdk_recording_path,
-            ignoreFolderConfiguration=True,
-            configuration={'useStereo': num_cams != 1, 'useMagnetometer': False, 'parameterSets': ['no-threads']})
-
         self.imuToCam = np.array(self.calibration_json['cameras'][args.index]['imuToCamera'])
 
-        self.replay.setExtendedOutputCallback(self.on_vio_output)
-        self.replay.setPlaybackSpeed(-1)
-
-    def on_vio_output(self, _, frames):
-        """
-        Callback function that gets called for each VIO output from the replay.
-        """
+    def run(self):
         import cv2
 
-        if self.should_quit:
-            self.replay.close()
-            return
-
-        self.vio_output_counter += 1
-
-        # Skip outputs if requested
-        if self.vio_output_counter <= self.args.skip_outputs:
-            if self.vio_output_counter % 100 == 0:
-                 print(f"Skipped {self.vio_output_counter} outputs...")
-            return
-
-        frame = frames[self.index]
-        if frame is None:
+        cam_calib = self.calibration_json['cameras'][self.index]
+        image = load_frame(self.args.sdk_recording_path, self.index, self.args.skip_outputs, cam_calib)
+        if image is None:
             print("No frame")
             return
-
-        image = frame.image.toArray()
 
         # --- Get Pixel from User Click (with zoom) ---
         zoom_factor = self.args.zoom
@@ -124,7 +170,8 @@ class RayApp:
         else:
             display_image = image
 
-        display_image = cv2.cvtColor(display_image, cv2.COLOR_GRAY2BGR)
+        if display_image.ndim == 2:
+            display_image = cv2.cvtColor(display_image, cv2.COLOR_GRAY2BGR)
 
         window_name = "Double-click target. Press SPACE to confirm selection. Use W, A, S, D keys to fine tune target."
         cv2.namedWindow(window_name)
@@ -151,7 +198,6 @@ class RayApp:
 
             key = cv2.waitKey(1) & 0xFF
             if key == 27 or key == ord("q"):
-                self.should_quit = True
                 return
             elif key == ord("w") and selected_point: clicked_point = (selected_point[0], selected_point[1] - 1)
             elif key == ord("a") and selected_point: clicked_point = (selected_point[0] - 1, selected_point[1])
@@ -166,27 +212,21 @@ class RayApp:
                 self.original_point = (x / zoom_factor, y / zoom_factor)
                 clicked_point = None
 
-        self.should_quit = True # Mark as done to prevent re-triggering
-
         if self.original_point is None:
             print("No point was selected. Exiting.")
             return
 
-        main_camera = frame.cameraPose.camera
-        ray = main_camera.pixelToRay(spectacularAI.PixelCoordinates(*self.original_point))
+        main_camera = spectacularAI.calibration.Camera(cam_calib, width=image.shape[1], height=image.shape[0])
+        ray = main_camera.pixelToRay(*self.original_point)
         if ray is None:
             print("pixelToRay failed (outside valid FoV?)")
             return
 
         camToImu = self.imuToCam[:3,:3].transpose()
-        self.rayImu = camToImu @ [ray.x, ray.y, ray.z]
+        self.rayImu = camToImu @ ray
 
         if not self.args.no_gravity:
-            camToWorld = frame.cameraPose.getCameraToWorldMatrix()
-            imuToWorld = camToWorld[:3, :3] @ self.imuToCam[:3,:3]
-            worldToImu = imuToWorld[:3, :3].transpose()
-            downVectorWorld = [0,0,-1]
-            downVectorImu = worldToImu @ downVectorWorld
+            downVectorImu = estimate_gravity_down_imu(self.args.sdk_recording_path, self.calibration_json)
             rightVectorImu = np.cross(downVectorImu, self.rayImu)
             forwardVectorImu = np.cross(rightVectorImu, downVectorImu)
 
@@ -208,9 +248,6 @@ class RayApp:
         if not self.args.no_gravity:
             self.calibration_json['imuToOutput'] = self.frd.tolist()
         print(json.dumps(self.calibration_json, indent=2))
-
-    def run(self):
-        self.replay.runReplay()
 
 
 def calibrate_frd(args):
